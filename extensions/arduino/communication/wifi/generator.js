@@ -20,6 +20,11 @@ function addGenerator(Blockly) {
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <stdint.h>
+#include "MAX30105.h"          // SparkFun MAX3010x library (heart rate)
+#include "heartRate.h"
+#include <TinyGPSPlus.h>       // TinyGPSPlus (GPS)
+#include <Adafruit_VL53L0X.h>  // Adafruit VL53L0X (ToF)
+#include <RTClib.h>            // Adafruit RTClib (RTC)
 #if defined(ARDUINO_ARCH_ESP32)
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
@@ -850,6 +855,185 @@ void writeDacSafe(int pin, int value) {
   ledcSetup(channel, 5000, 8);
   ledcAttachPin(pin, channel);
   ledcWrite(channel, value);
+}
+
+// ---------- I2C (shared: LCD/OLED/TCS34725 jeva j pins 21/22) ----------
+bool i2cStarted = false;
+void i2cEnsure() {
+  if (!i2cStarted) { Wire.begin(21, 22); i2cStarted = true; }
+}
+
+// ---------- MAX30102 Heart rate ----------
+MAX30105 hrSensor;
+bool hrReady = false;
+#define HR_RATE_SIZE 4
+byte hrRates[HR_RATE_SIZE] = {0, 0, 0, 0};
+byte hrSpot = 0;
+unsigned long hrLastBeat = 0;
+float hrBpm = 0;
+int hrAvg = 0;
+long hrIr = 0;
+bool hrBeat = false;        // beat seen since the last HEART_BEAT read
+#define HR_FINGER_IR 5000   // same threshold as the max30102 extension
+
+void hrReset() {
+  hrBpm = 0;
+  hrAvg = 0;
+  hrSpot = 0;
+  hrLastBeat = 0;
+  for (byte i = 0; i < HR_RATE_SIZE; i++) hrRates[i] = 0;
+}
+
+void hrPoll() {
+  if (!hrReady) return;
+  hrSensor.check();
+  while (hrSensor.available()) {
+    long ir = hrSensor.getFIFOIR();
+    hrIr = ir;
+    if (ir <= HR_FINGER_IR) { hrReset(); hrSensor.nextSample(); continue; }
+    if (checkForBeat(ir)) {
+      hrBeat = true;
+      unsigned long delta = millis() - hrLastBeat;
+      hrLastBeat = millis();
+      hrBpm = 60.0f / (delta / 1000.0f);
+      if (hrBpm > 20 && hrBpm < 255) {
+        hrRates[hrSpot++] = (byte)hrBpm;
+        hrSpot %= HR_RATE_SIZE;
+        int sum = 0;
+        for (byte i = 0; i < HR_RATE_SIZE; i++) sum += hrRates[i];
+        hrAvg = sum / HR_RATE_SIZE;
+      }
+    }
+    hrSensor.nextSample();
+  }
+}
+
+// bright = 31 / 60 / 127 (block: low / medium / high)
+bool hrBegin(int bright) {
+  // same LED current as the max30102 extension: low 5, medium 10, high 20
+  byte led = bright >= 127 ? 20 : bright >= 60 ? 10 : 5;
+  i2cEnsure();
+  hrReady = false;
+  hrReset();
+  hrBeat = false;
+  hrIr = 0;
+  bool found = hrSensor.begin(Wire, I2C_SPEED_FAST);
+  if (!found) { delay(100); found = hrSensor.begin(Wire, I2C_SPEED_FAST); }
+  if (!found) return false;
+  hrSensor.setup(led, 4, 2, 100, 411, 16384);   // Red + IR, 100 samples/s
+  hrSensor.clearFIFO();
+  hrReady = true;
+  return true;
+}
+
+// "HR <bpm> <avgBpm> <ir> <finger 0|1> <beat 0|1>"; beat = a beat since the last HR reply
+String hrReply() {
+  if (!hrReady) return "HR ERR";
+  hrPoll();
+  String s = "HR " + String(hrBpm, 1) + " " + String(hrAvg) + " " + String(hrIr) + " " +
+             (hrIr > HR_FINGER_IR ? "1" : "0") + " " + (hrBeat ? "1" : "0");
+  hrBeat = false;
+  return s;
+}
+
+// ---------- GPS (NEO-6M) on Serial2 ----------
+TinyGPSPlus gps;
+bool gpsReady = false;
+bool gpsSerialStarted = false;
+
+void gpsPoll() {
+  if (!gpsReady) return;
+  while (Serial2.available()) gps.encode(Serial2.read());
+}
+
+void gpsSerialBegin(long baud, int rx, int tx) {
+  if (gpsSerialStarted) Serial2.end();
+  Serial2.begin(baud, SERIAL_8N1, rx, tx);
+  gpsSerialStarted = true;
+}
+
+// Tries the usual NEO-6M baud rates and keeps the first one that gives NMEA
+// sentences ("$GPGGA", "$GNRMC", ...). Returns the baud, or 0 when none worked
+// (then 9600 stays set). Takes up to ~6 s.
+long gpsDetectBaud(int rx, int tx) {
+  const long rates[] = {9600, 4800, 38400, 57600, 115200};
+  for (byte r = 0; r < 5; r++) {
+    gpsSerialBegin(rates[r], rx, tx);
+    unsigned long start = millis();
+    char prev[3] = {0, 0, 0};
+    while (millis() - start < 1200) {
+      while (Serial2.available()) {
+        char c = Serial2.read();
+        // "$G?" followed by an upper-case letter = start of an NMEA sentence
+        if (prev[0] == '$' && prev[1] == 'G' && c >= 'A' && c <= 'Z' && prev[2] >= 'A' && prev[2] <= 'Z')
+          return rates[r];
+        prev[0] = prev[1]; prev[1] = prev[2]; prev[2] = c;
+      }
+      delay(5);
+    }
+  }
+  gpsSerialBegin(9600, rx, tx);
+  return 0;
+}
+
+// ---------- VL53L0X ToF ----------
+Adafruit_VL53L0X tof;
+bool tofReady = false;
+
+// mm, or -1 when out of range (same rules as the vl53l0x extension)
+int tofReadMm() {
+  VL53L0X_RangingMeasurementData_t m;
+  tof.rangingTest(&m, false);
+  if (m.RangeStatus == 4) return -1;
+  if (m.RangeMilliMeter >= 8190) return -1;
+  return m.RangeMilliMeter;
+}
+
+// ---------- RTC DS3231 / DS1307 ----------
+RTC_DS3231 rtcClock;   // DS1307 mate: RTC_DS1307 rtcClock;
+bool rtcReady = false;
+
+String two(int v) { return v < 10 ? "0" + String(v) : String(v); }
+
+// ---------- Traffic light (3 NeoPixel: 0 red, 1 yellow, 2 green) ----------
+Adafruit_NeoPixel* trafficStrip = nullptr;
+
+int trafficIndex(const char* s) {
+  if (!strcasecmp(s, "RED") || !strcmp(s, "0")) return 0;
+  if (!strcasecmp(s, "YELLOW") || !strcmp(s, "1")) return 1;
+  if (!strcasecmp(s, "GREEN") || !strcmp(s, "2")) return 2;
+  return -1;
+}
+
+uint32_t trafficColour(int i) {
+  if (i == 0) return trafficStrip->Color(255, 0, 0);
+  if (i == 1) return trafficStrip->Color(255, 150, 0);
+  return trafficStrip->Color(0, 255, 0);
+}
+
+// Without TRAFFIC_INIT use D32, like the traffic_light extension does on ESP32
+void trafficEnsure() {
+  if (trafficStrip != nullptr) return;
+  trafficStrip = new Adafruit_NeoPixel(3, 32, NEO_GRB + NEO_KHZ800);
+  trafficStrip->begin();
+  trafficStrip->clear();
+  trafficStrip->show();
+}
+
+void trafficShowOnly(int i) {
+  trafficStrip->clear();
+  trafficStrip->setPixelColor(i, trafficColour(i));
+  trafficStrip->show();
+}
+
+// delay() that keeps reading the heart rate sensor and GPS
+void sensorWait(unsigned long ms) {
+  unsigned long start = millis();
+  while (millis() - start < ms) {
+    hrPoll();
+    gpsPoll();
+    delay(10);
+  }
 }`;
 
     // ================= SETUP =================
@@ -3077,6 +3261,272 @@ void initializeWiFi() {
       return;
     }
 
+    // ================= HEART RATE (MAX30102) =================
+    // Used by the VM blocks (intermediateKit):
+    //   HR_INIT <sda> <scl> <31|60|127>
+    //   HR_READ / HR_MEASURE <sec> -> "HR <bpm> <avgBpm> <ir> <finger 0|1> <beat 0|1>"
+    if (cmd.startsWith("HR_INIT")) {
+      int sda = 21, scl = 22, bright = 31;
+      sscanf(cmd.c_str(), "HR_INIT %d %d %d", &sda, &scl, &bright);   // I2C is always on 21/22
+      server.send(200, "text/plain", hrBegin(bright) ? "OK" : "INIT_FAILED");
+      return;
+    }
+    if (cmd.startsWith("HR_READ")) {
+      server.send(200, "text/plain", hrReply());
+      return;
+    }
+    if (cmd.startsWith("HR_MEASURE")) {
+      float sec = 5;
+      sscanf(cmd.c_str(), "HR_MEASURE %f", &sec);
+      sec = constrain(sec, 0.0f, 60.0f);
+      if (hrReady && sec > 0) sensorWait((unsigned long)(sec * 1000.0f));
+      server.send(200, "text/plain", hrReply());
+      return;
+    }
+
+    if (cmd.startsWith("HEART_INIT")) {   // HEART_INIT [31|60|127]  (LED low/medium/high)
+      int bright = 31;
+      sscanf(cmd.c_str(), "HEART_INIT %d", &bright);
+      if (hrBegin(bright)) server.send(200, "text/plain", "OK");
+      else server.send(400, "text/plain", "INIT_FAILED");
+      return;
+    }
+    if (cmd.startsWith("HEART_BPM")) {
+      if (!hrReady) { server.send(400, "text/plain", "NOT_INITIALIZED"); return; }
+      hrPoll();
+      server.send(200, "text/plain", String(hrBpm, 1));
+      return;
+    }
+    if (cmd.startsWith("HEART_AVG")) {
+      if (!hrReady) { server.send(400, "text/plain", "NOT_INITIALIZED"); return; }
+      hrPoll();
+      server.send(200, "text/plain", String(hrAvg));
+      return;
+    }
+    if (cmd.startsWith("HEART_FINGER")) {
+      if (!hrReady) { server.send(400, "text/plain", "NOT_INITIALIZED"); return; }
+      hrPoll();
+      server.send(200, "text/plain", hrIr > HR_FINGER_IR ? "1" : "0");
+      return;
+    }
+    if (cmd.startsWith("HEART_IR")) {
+      if (!hrReady) { server.send(400, "text/plain", "NOT_INITIALIZED"); return; }
+      hrPoll();
+      server.send(200, "text/plain", String(hrIr));
+      return;
+    }
+    if (cmd.startsWith("HEART_BEAT")) {   // 1 if a beat came since the last HEART_BEAT
+      if (!hrReady) { server.send(400, "text/plain", "NOT_INITIALIZED"); return; }
+      hrPoll();
+      bool beat = hrBeat;
+      hrBeat = false;
+      server.send(200, "text/plain", beat ? "1" : "0");
+      return;
+    }
+    if (cmd.startsWith("HEART_MEASURE")) {   // HEART_MEASURE <seconds>
+      if (!hrReady) { server.send(400, "text/plain", "NOT_INITIALIZED"); return; }
+      float sec = 5;
+      sscanf(cmd.c_str(), "HEART_MEASURE %f", &sec);
+      if (sec > 0) sensorWait((unsigned long)(sec * 1000.0f));
+      server.send(200, "text/plain", "OK");
+      return;
+    }
+    if (cmd.startsWith("HEART_UPDATE")) {   // "heart rate read sensor" block
+      if (!hrReady) { server.send(400, "text/plain", "NOT_INITIALIZED"); return; }
+      hrPoll();
+      server.send(200, "text/plain", "OK");
+      return;
+    }
+
+    // ================= GPS (NEO-6M) =================
+    // GPS_INIT <rx> <tx>         -> finds the baud itself, "GPS_BAUD,<baud>" (0 = no GPS data, 9600 kept)
+    // GPS_INIT <rx> <tx> <baud>  -> uses that baud
+    if (cmd.startsWith("GPS_INIT")) {
+      int rx = 17, tx = 16;
+      long baud = 0;
+      sscanf(cmd.c_str(), "GPS_INIT %d %d %ld", &rx, &tx, &baud);
+      gps = TinyGPSPlus();
+      if (baud > 0) gpsSerialBegin(baud, rx, tx);
+      else baud = gpsDetectBaud(rx, tx);
+      gpsReady = true;
+      server.send(200, "text/plain", "GPS_BAUD," + String(baud));
+      return;
+    }
+    // GPS_READ -> "GPS <updated 0|1> <lat> <lng> <satellites> <altitude m> <speed km/h>"
+    if (cmd.startsWith("GPS_READ")) {
+      if (!gpsReady) { server.send(200, "text/plain", "GPS ERR"); return; }
+      gpsPoll();
+      bool updated = gps.location.isUpdated();   // read before lat()/lng(), they clear it
+      server.send(200, "text/plain", "GPS " + String(updated ? 1 : 0) + " " +
+        String(gps.location.lat(), 6) + " " + String(gps.location.lng(), 6) + " " +
+        String(gps.satellites.value()) + " " + String(gps.altitude.meters(), 1) + " " +
+        String(gps.speed.kmph(), 1));
+      return;
+    }
+    if (cmd.startsWith("GPS_")) {
+      if (!gpsReady) { server.send(400, "text/plain", "NOT_INITIALIZED"); return; }
+      gpsPoll();
+      if (cmd.startsWith("GPS_UPDATED")) server.send(200, "text/plain", gps.location.isUpdated() ? "1" : "0");
+      else if (cmd.startsWith("GPS_UPDATE")) server.send(200, "text/plain", "OK");   // data is already read in loop()
+      else if (cmd.startsWith("GPS_MAPS"))
+        server.send(200, "text/plain", "https://maps.google.com/?q=" + String(gps.location.lat(), 6) + "," + String(gps.location.lng(), 6));
+      else if (cmd.startsWith("GPS_VALID"))  server.send(200, "text/plain", gps.location.isValid() ? "1" : "0");
+      else if (cmd.startsWith("GPS_LAT"))   server.send(200, "text/plain", String(gps.location.lat(), 6));
+      else if (cmd.startsWith("GPS_LNG"))   server.send(200, "text/plain", String(gps.location.lng(), 6));
+      else if (cmd.startsWith("GPS_ALT"))   server.send(200, "text/plain", String(gps.altitude.meters(), 1));
+      else if (cmd.startsWith("GPS_SPEED")) server.send(200, "text/plain", String(gps.speed.kmph(), 1));
+      else if (cmd.startsWith("GPS_SATS"))  server.send(200, "text/plain", String(gps.satellites.value()));
+      else server.send(400, "text/plain", "UNKNOWN");
+      return;
+    }
+
+    // ================= ToF (VL53L0X) =================
+    if (cmd.startsWith("TOF_INIT")) {
+      i2cEnsure();
+      tofReady = tof.begin();
+      server.send(tofReady ? 200 : 400, "text/plain", tofReady ? "OK" : "INIT_FAILED");
+      return;
+    }
+    // TOF_READ -> "TOF <mm>";  TOF_READ CM -> "TOF <cm>";  -1 = no reading / out of range
+    if (cmd.startsWith("TOF_READ")) {
+      if (!tofReady) { server.send(200, "text/plain", "TOF -1"); return; }
+      int mm = tofReadMm();
+      if (cmd.indexOf("CM") > 0) server.send(200, "text/plain", mm < 0 ? "TOF -1" : "TOF " + String(mm / 10.0f, 1));
+      else server.send(200, "text/plain", "TOF " + String(mm));
+      return;
+    }
+    if (cmd.startsWith("TOF_CLOSER")) {   // TOF_CLOSER <cm>
+      if (!tofReady) { server.send(400, "text/plain", "NOT_INITIALIZED"); return; }
+      float cm = 10;
+      sscanf(cmd.c_str(), "TOF_CLOSER %f", &cm);
+      int mm = tofReadMm();
+      server.send(200, "text/plain", (mm >= 0 && mm < cm * 10.0f) ? "1" : "0");
+      return;
+    }
+    if (cmd.startsWith("TOF_INRANGE")) {
+      if (!tofReady) { server.send(400, "text/plain", "NOT_INITIALIZED"); return; }
+      server.send(200, "text/plain", tofReadMm() >= 0 ? "1" : "0");
+      return;
+    }
+
+    // ================= RTC (DS3231 / DS1307) =================
+    if (cmd.startsWith("RTC_INIT")) {
+      i2cEnsure();
+      rtcReady = rtcClock.begin();
+      server.send(rtcReady ? 200 : 400, "text/plain", rtcReady ? "OK" : "INIT_FAILED");
+      return;
+    }
+    if (cmd.startsWith("RTC_SET")) {
+      int y, mo, d, h, mi, s;
+      if (rtcReady && sscanf(cmd.c_str(), "RTC_SET %d %d %d %d %d %d", &y, &mo, &d, &h, &mi, &s) == 6) {
+        rtcClock.adjust(DateTime(y, mo, d, h, mi, s));
+        server.send(200, "text/plain", "OK");
+      } else server.send(400, "text/plain", rtcReady ? "INVALID_FORMAT" : "NOT_INITIALIZED");
+      return;
+    }
+    // RTC_READ -> "RTC <year> <month> <date> <hour> <minute> <second>"
+    if (cmd.startsWith("RTC_READ")) {
+      if (!rtcReady) { server.send(200, "text/plain", "RTC ERR"); return; }
+      DateTime now = rtcClock.now();
+      server.send(200, "text/plain", "RTC " + String(now.year()) + " " + String(now.month()) + " " +
+        String(now.day()) + " " + String(now.hour()) + " " + String(now.minute()) + " " + String(now.second()));
+      return;
+    }
+    if (cmd.startsWith("RTC_")) {
+      if (!rtcReady) { server.send(400, "text/plain", "NOT_INITIALIZED"); return; }
+      DateTime now = rtcClock.now();
+      if (cmd.startsWith("RTC_TIME"))
+        server.send(200, "text/plain", two(now.hour()) + ":" + two(now.minute()) + ":" + two(now.second()));
+      else if (cmd.startsWith("RTC_DATE"))
+        server.send(200, "text/plain", two(now.day()) + "/" + two(now.month()) + "/" + String(now.year()));
+      else if (cmd.startsWith("RTC_GET")) {
+        char f[10] = "";
+        sscanf(cmd.c_str(), "RTC_GET %9s", f);
+        // DATE (rtc_module block) and DAY = day of month; WEEKDAY or anything else = 0..6 (Sunday = 0)
+        int v = !strcasecmp(f, "YEAR") ? now.year() : !strcasecmp(f, "MONTH") ? now.month() :
+                (!strcasecmp(f, "DATE") || !strcasecmp(f, "DAY")) ? now.day() : !strcasecmp(f, "HOUR") ? now.hour() :
+                !strcasecmp(f, "MINUTE") ? now.minute() : !strcasecmp(f, "SECOND") ? now.second() :
+                now.dayOfTheWeek();
+        server.send(200, "text/plain", String(v));
+      } else server.send(400, "text/plain", "UNKNOWN");
+      return;
+    }
+
+    // ================= TRAFFIC LIGHT =================
+    if (cmd.startsWith("TRAFFIC_INIT")) {
+      int pin;
+      if (sscanf(cmd.c_str(), "TRAFFIC_INIT %d", &pin) == 1) {
+        if (trafficStrip != nullptr) delete trafficStrip;
+        trafficStrip = new Adafruit_NeoPixel(3, pin, NEO_GRB + NEO_KHZ800);
+        trafficStrip->begin();
+        trafficStrip->clear();
+        trafficStrip->show();
+        server.send(200, "text/plain", "OK");
+      } else server.send(400, "text/plain", "INVALID_FORMAT");
+      return;
+    }
+    // Light = RED / YELLOW / GREEN or 0 / 1 / 2. Without TRAFFIC_INIT, D32 is used.
+    if (cmd.startsWith("TRAFFIC_SET")) {   // TRAFFIC_SET RED 1
+      char light[10];
+      int on;
+      if (sscanf(cmd.c_str(), "TRAFFIC_SET %9s %d", light, &on) == 2 && trafficIndex(light) >= 0) {
+        trafficEnsure();
+        int i = trafficIndex(light);
+        trafficStrip->setPixelColor(i, on ? trafficColour(i) : 0);
+        trafficStrip->show();
+        server.send(200, "text/plain", "OK");
+      } else server.send(400, "text/plain", "INVALID_FORMAT");
+      return;
+    }
+    // TRAFFIC_ONLY 0 (VM blocks) or TRAFFIC_SHOW_ONLY RED: this light on, the others off
+    if (cmd.startsWith("TRAFFIC_ONLY") || cmd.startsWith("TRAFFIC_SHOW_ONLY")) {
+      char light[10];
+      if (sscanf(cmd.c_str(), "%*s %9s", light) == 1 && trafficIndex(light) >= 0) {
+        trafficEnsure();
+        trafficShowOnly(trafficIndex(light));
+        server.send(200, "text/plain", "OK");
+      } else server.send(400, "text/plain", "INVALID_FORMAT");
+      return;
+    }
+    if (cmd.startsWith("TRAFFIC_BLINK")) {   // TRAFFIC_BLINK YELLOW 3  (0.5 s on, 0.5 s off)
+      char light[10];
+      int times;
+      if (sscanf(cmd.c_str(), "TRAFFIC_BLINK %9s %d", light, &times) == 2 && trafficIndex(light) >= 0) {
+        trafficEnsure();
+        int i = trafficIndex(light);
+        for (int n = 0; n < times; n++) {
+          trafficShowOnly(i);
+          sensorWait(500);
+          trafficStrip->clear();
+          trafficStrip->show();
+          sensorWait(500);
+        }
+        server.send(200, "text/plain", "OK");
+      } else server.send(400, "text/plain", "INVALID_FORMAT");
+      return;
+    }
+    if (cmd.startsWith("TRAFFIC_CYCLE")) {   // TRAFFIC_CYCLE 3 1 3  (seconds red, yellow, green)
+      float r, y, g;
+      if (sscanf(cmd.c_str(), "TRAFFIC_CYCLE %f %f %f", &r, &y, &g) == 3) {
+        trafficEnsure();
+        trafficShowOnly(0);
+        sensorWait((unsigned long)(max(r, 0.0f) * 1000.0f));
+        trafficShowOnly(1);
+        sensorWait((unsigned long)(max(y, 0.0f) * 1000.0f));
+        trafficShowOnly(2);
+        sensorWait((unsigned long)(max(g, 0.0f) * 1000.0f));
+        server.send(200, "text/plain", "OK");
+      } else server.send(400, "text/plain", "INVALID_FORMAT");
+      return;
+    }
+    if (cmd.startsWith("TRAFFIC_OFF")) {
+      trafficEnsure();
+      trafficStrip->clear();
+      trafficStrip->show();
+      server.send(200, "text/plain", "OK");
+      return;
+    }
+
     // ================= UNKNOWN COMMAND =================
     server.send(400, "text/plain", "UNKNOWN");
   });
@@ -3089,6 +3539,8 @@ void initializeWiFi() {
     // ================= LOOP =================
     Blockly.Arduino.loops_['wifi_loop'] = `
 server.handleClient();
+hrPoll();
+gpsPoll();
 {
   static unsigned long lastWifiTry = 0;
   static wl_status_t lastWifiSt = WL_IDLE_STATUS;
